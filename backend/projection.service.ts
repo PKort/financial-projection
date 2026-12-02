@@ -4,6 +4,7 @@ import {
   InternalServerErrorException,
   NotFoundException,
 } from '@nestjs/common';
+import { Prisma, RecurringTemplate } from '@prisma/client';
 import { PrismaService } from './prisma.service';
 
 type ProjectionRow = {
@@ -994,39 +995,73 @@ return this.prisma.transaction.create({
     );
     await this.ensureAccountExists(Number(data.accountId));
 
-    const updated = await this.prisma.recurringTemplate.update({
-      where: { id },
-      data: {
-        accountId: Number(data.accountId),
-        info: data.info.trim(),
-        amount: Number(data.amount),
-        startDate: this.normalizeDate(data.startDate),
-        endDate: data.endDate ? this.normalizeDate(data.endDate) : null,
-        multiplier: data.multiplier ? Number(data.multiplier) : 1,
-        period: data.period,
-        dayOfMonth: data.dayOfMonth != null ? Number(data.dayOfMonth) : null,
-        transactionGroupId: data.transactionGroupId ?? null,
-        transactionSubgroupId: data.transactionSubgroupId ?? null,
-        isActive: data.isActive ?? true,
-      },
-    });
+    return this.runRecurringTransaction(async (db) => {
+      const current = await db.recurringTemplate.findUnique({ where: { id } });
+      if (!current) {
+        throw new NotFoundException(`Szablon ${id} nie istnieje.`);
+      }
 
-    // Wystąpienia są materializowane z wyprzedzeniem. Aktualizujemy ich
-    // klasyfikację razem z szablonem, żeby zmiana była od razu widoczna
-    // w już wygenerowanej projekcji.
-    await this.prisma.transaction.updateMany({
-      where: {
+      const updated = await db.recurringTemplate.update({
+        where: { id },
+        data: {
+          accountId: Number(data.accountId),
+          info: data.info.trim(),
+          amount: Number(data.amount),
+          startDate: this.normalizeDate(data.startDate),
+          endDate: data.endDate ? this.normalizeDate(data.endDate) : null,
+          multiplier: data.multiplier ? Number(data.multiplier) : 1,
+          period: data.period,
+          dayOfMonth: data.dayOfMonth != null ? Number(data.dayOfMonth) : null,
+          transactionGroupId: data.transactionGroupId ?? null,
+          transactionSubgroupId: data.transactionSubgroupId ?? null,
+          isActive: data.isActive ?? current.isActive,
+        },
+      });
+
+      const today = this.normalizeDate(this.toDateString(new Date()));
+      const pending = {
         recurringTemplateId: id,
-        isGenerated: true,
-        type: 'recurring',
-      },
-      data: {
-        transactionGroupId: updated.transactionGroupId,
-        transactionSubgroupId: updated.transactionSubgroupId,
-      },
-    });
+        isCleared: false,
+        date: { gte: today },
+      };
+      const scheduleChanged =
+        current.startDate.getTime() !== updated.startDate.getTime() ||
+        current.endDate?.getTime() !== updated.endDate?.getTime() ||
+        current.multiplier !== updated.multiplier ||
+        current.period !== updated.period ||
+        current.dayOfMonth !== updated.dayOfMonth ||
+        current.isActive !== updated.isActive;
 
-    return updated;
+      if (scheduleChanged) {
+        const occurrences = await db.transaction.findMany({
+          where: pending,
+          select: { id: true, date: true, recurrenceDate: true },
+        });
+        if (occurrences.length) {
+          const horizon = new Date(occurrences.reduce(
+            (latest, row) => Math.max(latest, row.date.getTime(), row.recurrenceDate?.getTime() ?? 0),
+            this.addMonths(today, 12).getTime(),
+          ));
+          const dates = updated.isActive ? this.getOccurrenceDates(updated, today, horizon) : [];
+          const scheduled = new Set(dates.map((date) => date.getTime()));
+          const obsolete = occurrences
+            .filter((row) => !scheduled.has(row.date.getTime()) ||
+              row.recurrenceDate?.getTime() !== row.date.getTime())
+            .map((row) => row.id);
+          if (obsolete.length) {
+            await db.transaction.deleteMany({ where: { ...pending, id: { in: obsolete } } });
+          }
+          await this.createMissingOccurrences(db, updated, dates);
+        }
+      }
+
+      await db.transaction.updateMany({
+        where: pending,
+        data: this.recurringTransactionFields(updated),
+      });
+
+      return updated;
+    });
   }
 
   async deleteRecurringTemplate(id: number) {
@@ -1413,52 +1448,84 @@ return this.prisma.transaction.create({
     }
   }
 
-  private async materializeRecurringTransactions(startDate: Date, endDate: Date, accounts: any[]) {
-    const templates = await this.prisma.recurringTemplate.findMany({
-      where: {
-        isActive: true,
-        startDate: { lte: endDate },
-        OR: [{ endDate: null }, { endDate: { gte: startDate } }],
-      },
-      orderBy: { id: 'asc' },
-    });
-
-    for (const template of templates) {
-      const occurrences = this.getOccurrenceDates(template, startDate, endDate);
-
-      for (const occurrence of occurrences) {
-        const existing = await this.prisma.transaction.findFirst({
-          where: {
-            recurringTemplateId: template.id,
-            recurrenceDate: occurrence,
-          },
+  private async runRecurringTransaction<T>(work: (db: Prisma.TransactionClient) => Promise<T>) {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.prisma.$transaction(work, {
+          isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
         });
-
-        if (existing) continue;
-
-        await this.prisma.transaction.create({
-          data: {
-            userId: 0,
-            date: occurrence,
-            info: template.info,
-            income: null,
-            expense: Number(template.amount),
-            type: 'recurring',
-            isCleared: false,
-            isSalaryIncome: false,
-            accountId: template.accountId,
-            sourceAccountId: null,
-            destinationAccountId: null,
-            transactionGroupId: template.transactionGroupId,
-            transactionSubgroupId: template.transactionSubgroupId,
-            recurringTemplateId: template.id,
-            recurrenceDate: occurrence,
-            isGenerated: true,
-          },
-        });
+      } catch (error) {
+        if (attempt === 3 || !(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2034') {
+          throw error;
+        }
       }
     }
-	
+  }
+
+  private recurringTransactionFields(template: RecurringTemplate) {
+    return {
+      info: template.info,
+      income: null,
+      expense: template.amount,
+      incomeFormula: null,
+      expenseFormula: null,
+      type: 'recurring',
+      isSalaryIncome: false,
+      accountId: template.accountId,
+      sourceAccountId: null,
+      destinationAccountId: null,
+      transactionGroupId: template.transactionGroupId,
+      transactionSubgroupId: template.transactionSubgroupId,
+    };
+  }
+
+  private async createMissingOccurrences(
+    db: Prisma.TransactionClient,
+    template: RecurringTemplate,
+    dates: Date[],
+  ) {
+    if (!dates.length) return;
+
+    const existing = await db.transaction.findMany({
+      where: {
+        recurringTemplateId: template.id,
+        recurrenceDate: { gte: dates[0], lte: dates[dates.length - 1] },
+      },
+      select: { recurrenceDate: true },
+    });
+    const occupied = new Set(existing.map((row) => row.recurrenceDate?.getTime()));
+    const fields = this.recurringTransactionFields(template);
+    const missing = dates.filter((date) => !occupied.has(date.getTime()));
+    if (missing.length) {
+      await db.transaction.createMany({
+        data: missing.map((date) => ({
+          ...fields,
+          userId: template.userId,
+          date,
+          recurrenceDate: date,
+          recurringTemplateId: template.id,
+          isGenerated: true,
+        })),
+      });
+    }
+  }
+
+  private async materializeRecurringTransactions(startDate: Date, endDate: Date, accounts: any[]) {
+    await this.runRecurringTransaction(async (db) => {
+      const templates = await db.recurringTemplate.findMany({
+        where: {
+          isActive: true,
+          startDate: { lte: endDate },
+          OR: [{ endDate: null }, { endDate: { gte: startDate } }],
+        },
+        orderBy: { id: 'asc' },
+      });
+      for (const template of templates) {
+        const dates = this.getOccurrenceDates(template, startDate, endDate);
+        await this.createMissingOccurrences(db, template, dates);
+      }
+    });
+
     const creditCardType = await this.prisma.accountType.findFirst({
       where: {
         OR: [{ code: 'credit_card' }, { code: 'credit_card' }],
@@ -1606,18 +1673,14 @@ return this.prisma.transaction.create({
     const end = template.endDate ? new Date(template.endDate) : null;
     if (end) end.setHours(0, 0, 0, 0);
 
-    while (current <= to) {
-      if (
-        current >= from &&
-        (!end || current <= end) &&
-        this.isRecurringTriggerDay(current, template)
-      ) {
+    if (current < from) current.setTime(from.getTime());
+
+    while (current <= to && (!end || current <= end)) {
+      if (this.isRecurringTriggerDay(current, template)) {
         dates.push(new Date(current));
       }
 
       current.setDate(current.getDate() + 1);
-
-      if (dates.length > 2000) break;
     }
 
     return dates;
@@ -1813,8 +1876,7 @@ return this.prisma.transaction.create({
     const period = template.period;
 
     if (period === 'day') {
-      const diffMs = currentDate.getTime() - startDate.getTime();
-      const diffDays = Math.floor(diffMs / 86400000);
+      const diffDays = this.diffDays(startDate, currentDate);
       return diffDays >= 0 && diffDays % multiplier === 0;
     }
 
