@@ -4,7 +4,7 @@ import {
   InternalServerErrorException,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma, RecurringTemplate } from '@prisma/client';
+import { Account, Prisma, RecurringTemplate } from '@prisma/client';
 import { PrismaService } from './prisma.service';
 
 type ProjectionRow = {
@@ -637,20 +637,31 @@ export class ProjectionService {
       }
     }
 
-    return this.prisma.account.update({
-      where: { id },
-      data: {
-        name,
-        accountTypeId: nextAccountTypeId,
-        initialBalance: Number(data.initialBalance ?? existing.initialBalance),
-        includeInDailyBudget: data.includeInDailyBudget ?? existing.includeInDailyBudget,
-        creditLimit: nextCreditLimit,
-        repaymentAccountId: nextRepaymentAccountId,
-        autoRepaymentEnabled: isCreditCard ? nextAutoRepaymentEnabled : false,
-        autoRepaymentOffsetDays: isCreditCard ? nextAutoRepaymentOffsetDays : 1,
-        autoRepaymentGroupId: isCreditCard ? nextAutoRepaymentGroupId : null,
-        autoRepaymentSubgroupId: isCreditCard ? nextAutoRepaymentSubgroupId : null,
-      },
+    return this.runSerializableTransaction(async (db) => {
+      const current = await db.account.findUnique({ where: { id } });
+      if (!current) throw new NotFoundException(`Konto ${id} nie istnieje.`);
+      const updated = await db.account.update({
+        where: { id },
+        data: {
+          name,
+          accountTypeId: nextAccountTypeId,
+          initialBalance: Number(data.initialBalance ?? existing.initialBalance),
+          includeInDailyBudget: data.includeInDailyBudget ?? existing.includeInDailyBudget,
+          creditLimit: nextCreditLimit,
+          repaymentAccountId: nextRepaymentAccountId,
+          autoRepaymentEnabled: isCreditCard ? nextAutoRepaymentEnabled : false,
+          autoRepaymentOffsetDays: isCreditCard ? nextAutoRepaymentOffsetDays : 1,
+          autoRepaymentGroupId: isCreditCard ? nextAutoRepaymentGroupId : null,
+          autoRepaymentSubgroupId: isCreditCard ? nextAutoRepaymentSubgroupId : null,
+        },
+      });
+
+      if (updated.autoRepaymentEnabled && updated.autoRepaymentOffsetDays !== current.autoRepaymentOffsetDays) {
+        const today = this.normalizeDate(this.toDateString(new Date()));
+        await this.rescheduleAutoRepayments(db, updated, today, current.autoRepaymentOffsetDays);
+      }
+
+      return updated;
     });
   }
 
@@ -995,7 +1006,7 @@ return this.prisma.transaction.create({
     );
     await this.ensureAccountExists(Number(data.accountId));
 
-    return this.runRecurringTransaction(async (db) => {
+    return this.runSerializableTransaction(async (db) => {
       const current = await db.recurringTemplate.findUnique({ where: { id } });
       if (!current) {
         throw new NotFoundException(`Szablon ${id} nie istnieje.`);
@@ -1143,7 +1154,7 @@ return this.prisma.transaction.create({
   	  },
 	  });
 
-      await this.materializeRecurringTransactions(startDate, summaryEndDate, accounts);
+      await this.materializeRecurringTransactions(startDate, summaryEndDate);
 
       const includedAccountIds = new Set<number>(
         accounts
@@ -1448,7 +1459,7 @@ return this.prisma.transaction.create({
     }
   }
 
-  private async runRecurringTransaction<T>(work: (db: Prisma.TransactionClient) => Promise<T>) {
+  private async runSerializableTransaction<T>(work: (db: Prisma.TransactionClient) => Promise<T>) {
     for (let attempt = 1; ; attempt++) {
       try {
         return await this.prisma.$transaction(work, {
@@ -1510,8 +1521,8 @@ return this.prisma.transaction.create({
     }
   }
 
-  private async materializeRecurringTransactions(startDate: Date, endDate: Date, accounts: any[]) {
-    await this.runRecurringTransaction(async (db) => {
+  private async materializeRecurringTransactions(startDate: Date, endDate: Date) {
+    await this.runSerializableTransaction(async (db) => {
       const templates = await db.recurringTemplate.findMany({
         where: {
           isActive: true,
@@ -1544,125 +1555,219 @@ return this.prisma.transaction.create({
       where: { code: 'credit-card-repayment' },
     });
 
-    const creditCards = accounts.filter(
-      (account) =>
-        account.accountTypeId === creditCardType.id &&
-        account.autoRepaymentEnabled &&
-        account.repaymentAccountId != null,
-    );
     const today = this.normalizeDate(this.toDateString(new Date()));
+    const creditCards = await this.prisma.account.findMany({
+      where: { accountTypeId: creditCardType.id, autoRepaymentEnabled: true, repaymentAccountId: { not: null } },
+      select: { id: true },
+    });
 
-    for (const creditCard of creditCards) {
-      const repaymentDates = this.getAutoRepaymentDates(
-        creditCard.autoRepaymentOffsetDays ?? 1,
-        startDate,
-        endDate,
-      );
+    for (const { id } of creditCards) {
+      await this.runSerializableTransaction(async (db) => {
+        const creditCard = await db.account.findUnique({ where: { id } });
+        if (
+          !creditCard ||
+          creditCard.accountTypeId !== creditCardType.id ||
+          !creditCard.autoRepaymentEnabled ||
+          creditCard.repaymentAccountId == null
+        ) return;
 
-      for (const repaymentDate of repaymentDates) {
-        // Historia nie jest projekcją: rzeczywistych, minionych spłat nie
-        // wolno zmieniać ani usuwać po ponownym przeliczeniu salda karty.
-        if (repaymentDate < today) continue;
+        const protectedDates = await this.rescheduleAutoRepayments(db, creditCard, today);
+        const repaymentDates = this.getAutoRepaymentDates(
+          creditCard.autoRepaymentOffsetDays ?? 1,
+          startDate,
+          endDate,
+        );
 
-        const closingDate = new Date(repaymentDate);
-        // Spłata obejmuje wszystkie operacje wykonane do dnia poprzedzającego
-        // termin spłaty. Wcześniej odejmowaliśmy tutaj cały offset, przez co
-        // np. spłata 19. dnia miesiąca uwzględniała tylko operacje do 1. dnia.
-        closingDate.setDate(closingDate.getDate() - 1);
-        closingDate.setHours(0, 0, 0, 0);
+        for (const repaymentDate of repaymentDates) {
+          // Historia nie jest projekcją: rzeczywistych, minionych spłat nie
+          // wolno zmieniać ani usuwać po ponownym przeliczeniu salda karty.
+          if (repaymentDate < today || protectedDates.has(repaymentDate.getTime())) continue;
 
-        const generationKey = `auto-repayment:${creditCard.id}:${this.toDateString(repaymentDate)}`;
-        const repaymentGroupId =
-          creditCard.autoRepaymentGroupId ?? defaultRepaymentGroup?.id ?? null;
-        const repaymentSubgroupId =
-          creditCard.autoRepaymentSubgroupId ?? defaultRepaymentSubgroup?.id ?? null;
+          const closingDate = new Date(repaymentDate);
+          // Spłata obejmuje wszystkie operacje wykonane do dnia poprzedzającego
+          // termin spłaty. Wcześniej odejmowaliśmy tutaj cały offset, przez co
+          // np. spłata 19. dnia miesiąca uwzględniała tylko operacje do 1. dnia.
+          closingDate.setDate(closingDate.getDate() - 1);
+          closingDate.setHours(0, 0, 0, 0);
 
-        const existing = await this.prisma.transaction.findUnique({
-          where: { generationKey },
-        });
+          const generationKey = this.autoRepaymentKey(creditCard.id, repaymentDate);
+          const repaymentGroupId =
+            creditCard.autoRepaymentGroupId ?? defaultRepaymentGroup?.id ?? null;
+          const repaymentSubgroupId =
+            creditCard.autoRepaymentSubgroupId ?? defaultRepaymentSubgroup?.id ?? null;
 
-        // Ręcznie rozliczona spłata jest potwierdzona i również nie powinna
-        // zostać nadpisana przez automatykę, nawet gdy jej termin jest dziś
-        // lub w przyszłości.
-        if (existing?.isCleared) continue;
+          const existing = await db.transaction.findUnique({
+            where: { generationKey },
+          });
 
-        const cardTransactions = await this.prisma.transaction.findMany({
-          where: {
-            date: { lte: closingDate },
-            OR: [
-              { accountId: creditCard.id },
-              { sourceAccountId: creditCard.id },
-              { destinationAccountId: creditCard.id },
-            ],
-          },
-          orderBy: [{ date: 'asc' }, { id: 'asc' }],
-        });
+          // Ręcznie rozliczona spłata jest potwierdzona i również nie powinna
+          // zostać nadpisana przez automatykę, nawet gdy jej termin jest dziś
+          // lub w przyszłości.
+          if (existing?.isCleared) continue;
 
-        let cardBalance = Number(creditCard.initialBalance ?? 0);
-        for (const tx of cardTransactions.filter((tx) => tx.generationKey !== generationKey)) {
-          if (tx.type === 'transfer') {
-            if (tx.sourceAccountId === creditCard.id) {
-              cardBalance -= Number(tx.expense ?? 0);
+          const cardTransactions = await db.transaction.findMany({
+            where: {
+              date: { lte: closingDate },
+              OR: [
+                { accountId: creditCard.id },
+                { sourceAccountId: creditCard.id },
+                { destinationAccountId: creditCard.id },
+              ],
+            },
+            orderBy: [{ date: 'asc' }, { id: 'asc' }],
+          });
+
+          let cardBalance = Number(creditCard.initialBalance ?? 0);
+          for (const tx of cardTransactions.filter((tx) => tx.generationKey !== generationKey)) {
+            if (tx.type === 'transfer') {
+              if (tx.sourceAccountId === creditCard.id) {
+                cardBalance -= Number(tx.expense ?? 0);
+              }
+              if (tx.destinationAccountId === creditCard.id) {
+                cardBalance += Number(tx.expense ?? 0);
+              }
+            } else if (tx.accountId === creditCard.id) {
+              cardBalance += Number(tx.income ?? 0) - Number(tx.expense ?? 0);
             }
-            if (tx.destinationAccountId === creditCard.id) {
-              cardBalance += Number(tx.expense ?? 0);
+          }
+
+          const repaymentAmount = Math.max(0, -cardBalance);
+
+          if (existing) {
+            if (repaymentAmount <= 0) {
+              // Zwrot lub korekta mogła zmniejszyć zadłużenie do zera.
+              // Usuń wtedy wcześniej wygenerowaną, już niepotrzebną spłatę.
+              await db.transaction.delete({ where: { id: existing.id } });
+            } else if (
+              Number(existing.expense ?? 0) !== repaymentAmount ||
+              existing.transactionGroupId !== repaymentGroupId ||
+              existing.transactionSubgroupId !== repaymentSubgroupId
+            ) {
+              await db.transaction.update({
+                where: { id: existing.id },
+                data: {
+                  expense: repaymentAmount,
+                  transactionGroupId: repaymentGroupId,
+                  transactionSubgroupId: repaymentSubgroupId,
+                },
+              });
             }
-          } else if (tx.accountId === creditCard.id) {
-            cardBalance += Number(tx.income ?? 0) - Number(tx.expense ?? 0);
+            continue;
           }
+
+          if (repaymentAmount <= 0) continue;
+
+          await db.transaction.createMany({
+            skipDuplicates: true,
+            data: {
+              userId: 0,
+              date: repaymentDate,
+              info: `Automatyczna spłata: ${creditCard.name}`,
+              income: null,
+              expense: repaymentAmount,
+              type: 'transfer',
+              isCleared: false,
+              isSalaryIncome: false,
+              transactionGroupId: repaymentGroupId,
+              transactionSubgroupId: repaymentSubgroupId,
+              accountId: null,
+              sourceAccountId: creditCard.repaymentAccountId,
+              destinationAccountId: creditCard.id,
+              recurringTemplateId: null,
+              recurrenceDate: null,
+              isGenerated: true,
+              generationKey,
+              generationKind: 'auto_repayment',
+              autoGeneratedSourceAccountId: creditCard.id,
+            },
+          });
         }
+      });
+    }
+  }
 
-        const repaymentAmount = Math.max(0, -cardBalance);
+  private autoRepaymentKey(cardId: number, date: Date) {
+    return `auto-repayment:${cardId}:${this.toDateString(date)}`;
+  }
 
-        if (existing) {
-          if (repaymentAmount <= 0) {
-            // Zwrot lub korekta mogła zmniejszyć zadłużenie do zera.
-            // Usuń wtedy wcześniej wygenerowaną, już niepotrzebną spłatę.
-            await this.prisma.transaction.delete({ where: { id: existing.id } });
-          } else if (
-            Number(existing.expense ?? 0) !== repaymentAmount ||
-            existing.transactionGroupId !== repaymentGroupId ||
-            existing.transactionSubgroupId !== repaymentSubgroupId
-          ) {
-            await this.prisma.transaction.update({
-              where: { id: existing.id },
-              data: {
-                expense: repaymentAmount,
-                transactionGroupId: repaymentGroupId,
-                transactionSubgroupId: repaymentSubgroupId,
-              },
-            });
-          }
-          continue;
-        }
+  private autoRepaymentDate(month: Date, offsetDays: number) {
+    return new Date(month.getFullYear(), month.getMonth(), 1 + offsetDays);
+  }
 
-        if (repaymentAmount <= 0) continue;
+  private async rescheduleAutoRepayments(
+    db: Prisma.TransactionClient,
+    card: Account,
+    today: Date,
+    previousOffset = card.autoRepaymentOffsetDays,
+  ) {
+    const rows = await db.transaction.findMany({
+      where: { generationKind: 'auto_repayment', autoGeneratedSourceAccountId: card.id },
+      select: { id: true, date: true, generationKey: true, isCleared: true },
+      orderBy: { id: 'asc' },
+    });
+    const protectedDates = new Set<number>();
+    const planned = new Map<number, { date: Date; key: string; row: (typeof rows)[number] }>();
+    const obsoleteIds: number[] = [];
 
-        await this.prisma.transaction.create({
-          data: {
-            userId: 0,
-            date: repaymentDate,
-            info: `Automatyczna spłata: ${creditCard.name}`,
-            income: null,
-            expense: repaymentAmount,
-            type: 'transfer',
-            isCleared: false,
-            isSalaryIncome: false,
-            transactionGroupId: repaymentGroupId,
-            transactionSubgroupId: repaymentSubgroupId,
-            accountId: null,
-            sourceAccountId: creditCard.repaymentAccountId,
-            destinationAccountId: creditCard.id,
-            recurringTemplateId: null,
-            recurrenceDate: null,
-            isGenerated: true,
-            generationKey,
-            generationKind: 'auto_repayment',
-            autoGeneratedSourceAccountId: creditCard.id,
-          },
-        });
+    for (const row of rows) {
+      const scheduledDate = row.generationKey
+        ? this.normalizeDate(row.generationKey.slice(-10))
+        : row.date;
+      const matchingMonth = (offset: number) => {
+        const month = new Date(scheduledDate);
+        month.setDate(month.getDate() - offset);
+        return month.getDate() === 1 ? month : null;
+      };
+      // An offset can place the transfer in the following calendar month.
+      const month = matchingMonth(previousOffset) ?? matchingMonth(card.autoRepaymentOffsetDays) ?? scheduledDate;
+      const date = this.autoRepaymentDate(month, card.autoRepaymentOffsetDays);
+      const time = date.getTime();
+      const key = this.autoRepaymentKey(card.id, date);
+
+      if (row.isCleared || row.date < today) {
+        protectedDates.add(time);
+        protectedDates.add(scheduledDate.getTime());
+        continue;
+      }
+
+      if (date < today) {
+        obsoleteIds.push(row.id);
+        continue;
+      }
+
+      const existing = planned.get(time);
+      if (!existing || (existing.row.generationKey !== key && row.generationKey === key)) {
+        if (existing) obsoleteIds.push(existing.row.id);
+        planned.set(time, { date, key, row });
+      } else {
+        obsoleteIds.push(row.id);
       }
     }
+
+    const moves = [];
+    for (const [time, entry] of planned) {
+      if (protectedDates.has(time)) {
+        obsoleteIds.push(entry.row.id);
+      } else if (entry.row.generationKey !== entry.key) {
+        moves.push(entry);
+      }
+    }
+
+    if (obsoleteIds.length) {
+      await db.transaction.deleteMany({ where: { id: { in: obsoleteIds } } });
+    }
+    if (moves.length) {
+      // Vacate old keys first in case one cycle moves onto another cycle's old date.
+      await db.transaction.updateMany({
+        where: { id: { in: moves.map(({ row }) => row.id) } },
+        data: { generationKey: null },
+      });
+      for (const { row, date, key } of moves) {
+        await db.transaction.update({ where: { id: row.id }, data: { date, generationKey: key } });
+      }
+    }
+
+    return protectedDates;
   }
 
   private getOccurrenceDates(template: any, from: Date, to: Date): Date[] {
@@ -1685,28 +1790,23 @@ return this.prisma.transaction.create({
 
     return dates;
   }
-  
-  private getAutoRepaymentDates(offsetDays: number, from: Date, to: Date): Date[] {
-  const dates: Date[] = [];
-  const cursor = new Date(from.getFullYear(), from.getMonth(), 1);
-  cursor.setHours(0, 0, 0, 0);
 
-  while (cursor <= to) {
-    const monthStart = new Date(cursor.getFullYear(), cursor.getMonth(), 1);
-    const repaymentDate = new Date(monthStart);
-    repaymentDate.setDate(repaymentDate.getDate() + Number(offsetDays || 0));
-    repaymentDate.setHours(0, 0, 0, 0);
-	
-    if (repaymentDate >= from && repaymentDate <= to) {
-      dates.push(new Date(repaymentDate));
+  private getAutoRepaymentDates(offsetDays: number, from: Date, to: Date): Date[] {
+    const dates: Date[] = [];
+    // The previous cycle can fall inside the requested range in a short month.
+    const cursor = new Date(from.getFullYear(), from.getMonth() - 1, 1);
+
+    while (cursor <= to) {
+      const repaymentDate = this.autoRepaymentDate(cursor, offsetDays);
+      if (repaymentDate >= from && repaymentDate <= to) {
+        dates.push(repaymentDate);
+      }
+      cursor.setMonth(cursor.getMonth() + 1);
     }
-	
-    cursor.setMonth(cursor.getMonth() + 1);
-  }
 
     return dates;
   }
-  
+
 
   private buildRowsForTransaction(
     tx: TransactionWithCategory,
